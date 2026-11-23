@@ -87,6 +87,47 @@ async fn test_path_inclusion_matcher(cx: &mut gpui::TestAppContext) {
         &worktree_settings
     ));
 
+    let external_dir = Entry {
+        is_external: true,
+        ..entry.clone()
+    };
+    assert!(!path_matcher.should_scan_gitignored_dir(
+        &external_dir,
+        &worktree_snapshot,
+        &worktree_settings
+    ));
+    let always_follow = WorktreeSettings {
+        scan_symlinks: settings::ScanSymlinksSetting::Always,
+        ..worktree_settings.clone()
+    };
+    assert!(path_matcher.should_scan_gitignored_dir(
+        &external_dir,
+        &worktree_snapshot,
+        &always_follow
+    ));
+
+    for pattern in ["root/src/data/*.csv", "root/src/data/main.csv", "root/src"] {
+        let query = SearchQuery::text(
+            "field",
+            false,
+            false,
+            true,
+            PathMatcher::new([pattern], PathStyle::Unix).unwrap(),
+            PathMatcher::default(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(
+            PathInclusionMatcher::new(Arc::new(query)).should_scan_gitignored_dir(
+                &entry,
+                &worktree_snapshot,
+                &worktree_settings
+            ),
+            "{pattern}"
+        );
+    }
+
     // 2. Test searching for `field`, including ignored files but updating
     // `files_to_include` to only include files under `src/lib`.
     let include_ignored = true;
@@ -111,4 +152,69 @@ async fn test_path_inclusion_matcher(cx: &mut gpui::TestAppContext) {
         &worktree_snapshot,
         &worktree_settings
     ));
+}
+
+#[test]
+fn excluded_directory_wins_over_a_matching_descendant() {
+    let excluded_file = RelPath::from_unix_str(Path::new("root/target/debug/log.txt")).unwrap();
+    let included_file = RelPath::from_unix_str(Path::new("root/src/log.txt")).unwrap();
+    for includes in [
+        PathMatcher::default(),
+        PathMatcher::new(["**/*.txt"], PathStyle::Unix).unwrap(),
+    ] {
+        let query = SearchQuery::text(
+            "needle",
+            false,
+            false,
+            true,
+            includes,
+            PathMatcher::new(["**/target"], PathStyle::Unix).unwrap(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(!query.match_path(&excluded_file));
+        assert!(query.match_path(&included_file));
+    }
+}
+
+#[gpui::test]
+async fn open_buffers_respect_root_qualified_filters(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    let roots = [path!("/notes"), path!("/archive")];
+    for root in roots {
+        fs.insert_tree(root, json!({"memo.txt": "needle"})).await;
+    }
+    let project = Project::test(fs, roots.map(Path::new), cx).await;
+    let mut buffers = Vec::new();
+    for path in [path!("/notes/memo.txt"), path!("/archive/memo.txt")] {
+        buffers.push(
+            project
+                .update(cx, |project, cx| project.open_local_buffer(path, cx))
+                .await
+                .unwrap(),
+        );
+    }
+    for (includes, excludes) in [(vec!["notes/memo.txt"], vec![]), (vec![], vec!["archive"])] {
+        let query = SearchQuery::text(
+            "needle",
+            false,
+            false,
+            false,
+            PathMatcher::new(includes, PathStyle::Unix).unwrap(),
+            PathMatcher::new(excludes, PathStyle::Unix).unwrap(),
+            true,
+            Some(buffers.clone()),
+        )
+        .unwrap();
+        let results = project.update(cx, |project, cx| project.search(query, cx));
+        let mut found = Vec::new();
+        while let Ok(result) = results.rx.recv().await {
+            if let project::search::SearchResult::Buffer { buffer, .. } = result {
+                found.push(buffer);
+            }
+        }
+        assert_eq!(found, vec![buffers[0].clone()]);
+    }
 }

@@ -44,6 +44,7 @@ pub struct SearchInputs {
     files_to_exclude: PathMatcher,
     match_full_paths: bool,
     buffers: Option<Vec<Entity<Buffer>>>,
+    excluded_worktrees: Vec<crate::WorktreeId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +140,7 @@ impl SearchQuery {
             .ascii_case_insensitive(!case_sensitive)
             .build([&query])?;
         let inner = SearchInputs {
+            excluded_worktrees: Vec::new(),
             query: query.into(),
             files_to_exclude,
             files_to_include,
@@ -173,6 +175,7 @@ impl SearchQuery {
     ) -> Result<Self> {
         let query = query.to_string();
         let inner = SearchInputs {
+            excluded_worktrees: Vec::new(),
             query: Arc::from(query.as_str()),
             files_to_include,
             files_to_exclude,
@@ -208,6 +211,7 @@ impl SearchQuery {
         let mut query = query.to_string();
         text::LineEnding::normalize(&mut query);
         let inner = SearchInputs {
+            excluded_worktrees: Vec::new(),
             query: Arc::from(query.as_str()),
             files_to_include,
             files_to_exclude,
@@ -640,19 +644,30 @@ impl SearchQuery {
     /// Check match full paths to determine whether you're required to pass a fully qualified
     /// project path (starts with a project root).
     pub fn match_path(&self, file_path: &RelPath) -> bool {
-        let mut path = file_path.to_rel_path_buf();
-        loop {
-            if self.files_to_exclude().is_match(&path) {
-                return false;
-            } else if self.files_to_include().sources().next().is_none()
-                || self.files_to_include().is_match(&path)
-            {
-                return true;
-            } else if !path.pop() {
-                return false;
+        let includes = self.files_to_include();
+        !self.is_path_excluded(file_path)
+            && (includes.sources().next().is_none()
+                || file_path.ancestors().any(|path| includes.is_match(path)))
+    }
+
+    pub(crate) fn is_path_excluded(&self, path: &RelPath) -> bool {
+        let excludes = self.files_to_exclude();
+        excludes.sources().next().is_some() && path.ancestors().any(|path| excludes.is_match(path))
+    }
+
+    /// A local UI scope, independent of user-entered path filters.
+    pub fn exclude_worktrees(&mut self, worktrees: Vec<crate::WorktreeId>) {
+        match self {
+            Self::Regex { inner, .. } | Self::Text { inner, .. } => {
+                inner.excluded_worktrees = worktrees
             }
         }
     }
+
+    pub fn includes_worktree(&self, id: crate::WorktreeId) -> bool {
+        !self.as_inner().excluded_worktrees.contains(&id)
+    }
+
     pub fn as_inner(&self) -> &SearchInputs {
         match self {
             Self::Regex { inner, .. } | Self::Text { inner, .. } => inner,

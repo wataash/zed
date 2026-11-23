@@ -168,37 +168,47 @@ impl Search {
     /// Prepares a project search run. The resulting [`SearchResultsHandle`] has to be used to specify whether you're interested in matching buffers
     /// or full search results.
     pub fn into_handle(mut self, query: SearchQuery, cx: &mut App) -> SearchResultsHandle {
+        if let SearchKind::Local { worktrees, .. } = &mut self.kind {
+            worktrees.retain(|worktree| query.includes_worktree(worktree.read(cx).id()));
+        }
         let mut open_buffers = HashMap::default();
         let mut unnamed_buffers = Vec::new();
         let mut entryless_file_buffers = Vec::new();
         const MAX_CONCURRENT_BUFFER_OPENS: usize = 64;
-        let searches_all_unnamed_buffers = !matches!(self.kind, SearchKind::OpenBuffersOnly);
-        let buffers = self.buffer_store.read(cx);
-        for handle in buffers.buffers() {
-            let buffer = handle.read(cx);
-            if !buffers.is_searchable(&buffer.remote_id()) {
-                continue;
-            } else if buffer
-                .file()
-                .is_some_and(|file| file.disk_state().is_deleted())
-            {
-                continue;
-            } else if let Some(entry_id) = buffer.entry_id(cx) {
-                open_buffers.insert(entry_id, buffer.as_rope().clone());
-            } else if searches_all_unnamed_buffers {
-                match (&self.kind, buffer.file()) {
-                    (SearchKind::Local { .. }, Some(file)) => {
-                        self.limit = self.limit.saturating_sub(1);
-                        let sort_key = (file.worktree_id(cx).to_proto(), file.path().clone());
-                        entryless_file_buffers.push((sort_key, handle));
-                    }
-                    (SearchKind::Remote { .. }, _) => {}
-                    _ => {
-                        self.limit = self.limit.saturating_sub(1);
-                        unnamed_buffers.push(handle);
-                    }
+        if !matches!(self.kind, SearchKind::OpenBuffersOnly) {
+            let buffers = self.buffer_store.read(cx);
+            for handle in buffers.buffers() {
+                let buffer = handle.read(cx);
+                if buffer
+                    .file()
+                    .is_some_and(|file| !query.includes_worktree(file.worktree_id(cx)))
+                {
+                    continue;
                 }
-            };
+                if !buffers.is_searchable(&buffer.remote_id()) {
+                    continue;
+                } else if buffer
+                    .file()
+                    .is_some_and(|file| file.disk_state().is_deleted())
+                {
+                    continue;
+                } else if let Some(entry_id) = buffer.entry_id(cx) {
+                    open_buffers.insert(entry_id, buffer.as_rope().clone());
+                } else {
+                    match (&self.kind, buffer.file()) {
+                        (SearchKind::Local { .. }, Some(file)) => {
+                            self.limit = self.limit.saturating_sub(1);
+                            let sort_key = (file.worktree_id(cx).to_proto(), file.path().clone());
+                            entryless_file_buffers.push((sort_key, handle));
+                        }
+                        (SearchKind::Remote { .. }, _) => {}
+                        _ => {
+                            self.limit = self.limit.saturating_sub(1);
+                            unnamed_buffers.push(handle);
+                        }
+                    }
+                };
+            }
         }
         unnamed_buffers.sort_by_cached_key(|buffer| path_key_sort_key(buffer, cx));
         entryless_file_buffers.sort_by(|(key_a, _), (key_b, _)| key_a.cmp(key_b));
@@ -488,7 +498,9 @@ impl Search {
                             let local = this.as_local_mut()?;
                             let barrier = entries_to_refresh
                                 .into_iter()
-                                .map(|path| local.add_path_prefix_to_scan(path).into_future())
+                                .map(|path| {
+                                    local.scan_ignored_directory_for_search(path).into_future()
+                                })
                                 .collect::<Vec<_>>();
                             Some(barrier)
                         });
@@ -671,11 +683,23 @@ impl Search {
             .filter(|buffer| {
                 let b = buffer.read(cx);
                 if let Some(file) = b.file() {
+                    if !search_query.includes_worktree(file.worktree_id(cx)) {
+                        return false;
+                    }
                     if file.disk_state().is_deleted() {
                         return false;
                     }
-                    if !search_query.match_path(file.path()) {
-                        return false;
+                    if search_query.filters_path() {
+                        let qualified = if search_query.match_full_paths() {
+                            worktree_store
+                                .worktree_for_id(file.worktree_id(cx), cx)
+                                .map(|tree| tree.read(cx).root_name().join(file.path()))
+                        } else {
+                            None
+                        };
+                        if !search_query.match_path(qualified.as_deref().unwrap_or(file.path())) {
+                            return false;
+                        }
                     }
                     if !search_query.include_ignored()
                         && let Some(entry) = b
@@ -1031,6 +1055,11 @@ impl PathInclusionMatcher {
         if !self.query.include_ignored() {
             return false;
         }
+        if entry.is_external
+            && worktree_settings.scan_symlinks == settings::ScanSymlinksSetting::Expanded
+        {
+            return false;
+        }
         if worktree_settings.is_path_excluded(&entry.path) {
             return false;
         }
@@ -1039,64 +1068,33 @@ impl PathInclusionMatcher {
         }
 
         let as_abs_path = LazyCell::new(move || snapshot.absolutize(&entry.path));
+        let project_path = LazyCell::new(|| snapshot.root_name().join(&entry.path));
         let entry_path = &entry.path;
-        // 3. Check Exclusions (Pruning)
-        // If the current path is a child of an excluded path, we stop.
-        let is_excluded = self.path_is_definitely_excluded(&entry_path, snapshot);
-
-        if is_excluded {
+        let filter_path: &RelPath = if self.query.match_full_paths() {
+            &project_path
+        } else {
+            entry_path
+        };
+        if self.query.is_path_excluded(filter_path) {
             return false;
         }
 
-        // 4. Check Inclusions (Traversal)
         if self.included.is_empty() {
             return true;
         }
 
         // We scan if the current path is a descendant of an include prefix
         // OR if the current path is an ancestor of an include prefix (we need to go deeper to find it).
-        let is_included = self.included.iter().any(|prefix| {
-            let (prefix_matches_entry, entry_matches_prefix) = if prefix.is_absolute() {
-                (
-                    prefix.starts_with(&**as_abs_path),
-                    as_abs_path.starts_with(prefix),
-                )
-            } else {
-                RelPath::new(prefix, snapshot.path_style()).map_or((false, false), |prefix| {
-                    (
-                        prefix.starts_with(entry_path),
-                        entry_path.starts_with(&prefix),
-                    )
-                })
-            };
-
-            // Logic:
-            // 1. entry_matches_prefix: We are inside the target zone (e.g. glob: src/, current: src/lib/). Keep scanning.
-            // 2. prefix_matches_entry: We are above the target zone (e.g. glob: src/foo/, current: src/). Keep scanning to reach foo.
-            prefix_matches_entry || entry_matches_prefix
-        });
-
-        is_included
-    }
-    fn path_is_definitely_excluded(&self, path: &RelPath, snapshot: &Snapshot) -> bool {
-        if !self.query.files_to_exclude().sources().next().is_none() {
-            let mut path = if self.query.match_full_paths() {
-                let mut full_path = snapshot.root_name().to_owned();
-                full_path.push(path);
-                full_path
-            } else {
-                path.to_owned()
-            };
-            loop {
-                if self.query.files_to_exclude().is_match(&path) {
-                    return true;
-                } else if !path.pop() {
-                    return false;
-                }
+        self.included.iter().any(|prefix| {
+            if prefix.is_absolute() {
+                return prefix.starts_with(&**as_abs_path) || as_abs_path.starts_with(prefix);
             }
-        } else {
-            false
-        }
+            RelPath::new(prefix, snapshot.path_style()).is_ok_and(|prefix| {
+                let overlaps =
+                    |path: &RelPath| path.starts_with(&prefix) || prefix.starts_with(path);
+                overlaps(entry_path) || (self.query.match_full_paths() && overlaps(&project_path))
+            })
+        })
     }
 }
 
